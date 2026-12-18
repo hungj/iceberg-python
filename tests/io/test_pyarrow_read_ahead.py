@@ -234,6 +234,59 @@ def test_orc_position_deletes_are_read_through_the_same_path(tmp_path: Path, val
     assert preads.called == (value != "0")
 
 
+@pytest.fixture(scope="module")
+def large_orc_deletes(tmp_path_factory: pytest.TempPathFactory) -> tuple[DataFile, dict[str, pa.ChunkedArray]]:
+    """A multi-stripe ORC position delete file covering many data files, and its deletes read without read-ahead."""
+    rng = random.Random(0)
+    expected: dict[str, list[int]] = {}
+    file_paths, positions = [], []
+    for i in range(300):
+        path = f"s3://warehouse/db/table/data/{i:05d}-" + "x" * (i % 37) + ".orc"
+        pos = rng.sample(range(10_000_000), 4_000)
+        expected[path] = pos
+        file_paths.extend([path] * len(pos))
+        positions.extend(pos)
+    table = pa.table({"file_path": file_paths, "pos": pa.array(positions, type=pa.int64())})
+    deletes_path = tmp_path_factory.mktemp("deletes") / "deletes.orc"
+    orc.write_table(table, str(deletes_path), stripe_size=64 * KB, compression="zstd")
+    assert orc.ORCFile(str(deletes_path)).nstripes > 10
+    data_file = DataFile.from_args(
+        file_path=str(deletes_path), file_format=FileFormat.ORC, file_size_in_bytes=deletes_path.stat().st_size
+    )
+    baseline = _read_deletes(PyArrowFileIO({READ_AHEAD_BYTES: "0"}), data_file)
+    assert {k: v.to_pylist() for k, v in baseline.items()} == expected
+    return data_file, baseline
+
+
+@pytest.mark.parametrize("budget_windows", [1, 32])
+@pytest.mark.parametrize("value", [None, "1", "4096", "16384", "131072", "1048576", "1073741824"])
+def test_large_orc_position_deletes_match_without_read_ahead(
+    large_orc_deletes: tuple[DataFile, dict[str, pa.ChunkedArray]], value: str | None, budget_windows: int
+) -> None:
+    """Position deletes from a large multi-stripe ORC file are identical for any read-ahead size and cache budget.
+
+    Small sizes and a one-window budget force many fetches, evictions of partly read windows and reads
+    that span windows.
+    """
+    data_file, baseline = large_orc_deletes
+    properties = {} if value is None else {READ_AHEAD_BYTES: value}
+
+    def with_budget(stream: Any, size: int, read_ahead_bytes: int) -> ReadAheadFile:
+        return ReadAheadFile(stream, size, read_ahead_bytes, budget_windows)
+
+    with patch("pyiceberg.io.pyarrow.ReadAheadFile", side_effect=with_budget), _count_reads() as preads:
+        deletes = _read_deletes(PyArrowFileIO(properties), data_file)
+
+    assert deletes.keys() == baseline.keys()
+    for path, positions in deletes.items():
+        assert positions.equals(baseline[path])
+    assert preads.called
+    assert all(
+        call.args[1] >= 0 and call.args[2] > 0 and call.args[1] + call.args[2] <= data_file.file_size_in_bytes
+        for call in preads.call_args_list
+    )
+
+
 def test_stream_is_closed_if_wrapping_fails(orc_file: tuple[Path, pa.Table]) -> None:
     path, _ = orc_file
     stream = MagicMock()
