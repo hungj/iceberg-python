@@ -31,7 +31,6 @@ from pyiceberg.expressions import AlwaysTrue
 from pyiceberg.io import load_file_io
 from pyiceberg.io.pyarrow import (
     READ_AHEAD_BYTES,
-    READ_AHEAD_BYTES_DEFAULT,
     ArrowScan,
     PyArrowFileIO,
     _open_data_file,
@@ -133,26 +132,30 @@ def _count_reads() -> Any:
     return patch.object(ReadAheadFile, "_pread", autospec=True, side_effect=original)
 
 
-def test_default_is_eight_mib() -> None:
-    assert READ_AHEAD_BYTES == "read-ahead-bytes"
-    assert READ_AHEAD_BYTES_DEFAULT == 8 * MB
-
-
 @pytest.mark.parametrize(
     ("properties", "expected"),
-    [({}, READ_AHEAD_BYTES_DEFAULT), ({READ_AHEAD_BYTES: "131072"}, 128 * KB), ({READ_AHEAD_BYTES: "33554432"}, 32 * MB)],
+    [
+        # Not configured: ORC is read ahead with 8 MiB.
+        ({}, 8 * MB),
+        ({"read-ahead-bytes": "131072"}, 128 * KB),
+        ({"read-ahead-bytes": "33554432"}, 32 * MB),
+    ],
+    ids=["unset", "128KiB", "32MiB"],
 )
 def test_orc_is_read_ahead_with_the_configured_size(
     orc_file: tuple[Path, pa.Table], properties: dict[str, str], expected: int
 ) -> None:
+    """The read-ahead size actually used for an ORC file: 8 MiB unless the FileIO property sets another."""
     path, _ = orc_file
     data_file = _data_file(path, FileFormat.ORC, 0)
     with patch("pyiceberg.io.pyarrow.ReadAheadFile", wraps=ReadAheadFile) as wrapper:
         with _open_data_file(PyArrowFileIO(properties), data_file) as f:
             assert isinstance(f, pa.PythonFile)
             assert f.read() == path.read_bytes()
-    assert wrapper.call_args.args[2] == expected
-    assert wrapper.call_args.args[1] == path.stat().st_size
+    wrapper.assert_called_once()
+    _, size, read_ahead_bytes = wrapper.call_args.args
+    assert read_ahead_bytes == expected
+    assert size == path.stat().st_size
 
 
 def test_zero_disables_read_ahead(orc_file: tuple[Path, pa.Table]) -> None:
